@@ -18,18 +18,12 @@ import asyncio
 import io
 import json
 import os
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-
-# Windows 控制台默认 GBK，中文日志会乱码；强制 UTF-8 输出。
-if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,7 +38,7 @@ import database
 import upload_utils
 from core.checkpointer import checkpointer_info, get_checkpointer
 from core.events import bind_loop, publish, subscribe
-from core.runner import execute_task, is_active, recover_interrupted_tasks, resume_task
+from core.runner import execute_task, is_active, recover_interrupted_tasks, review_is_waiting, submit_review
 from document_loader import extract_text
 from models import (
     GlossaryTerm,
@@ -57,7 +51,7 @@ from models import (
     TranslateRequest,
     TranslateResponse,
 )
-from workflow import STAGE_PROGRESS, get_workflow, normalize_glossary
+from workflow import STAGE_PROGRESS, get_workflow, normalize_glossary, translation_revision
 
 # ============================================
 # 全局配置 / 后台线程池
@@ -134,6 +128,8 @@ def _task_brief(row: dict) -> dict:
         "retry_count": int(row.get("retry_count") or 0),
         "created_at": _dt_str(row.get("created_at")),
         "title": _title(row.get("source_text") or ""),
+        "source_lang": row.get("source_lang") or "",
+        "target_lang": row.get("target_lang") or "",
     }
 
 
@@ -212,7 +208,8 @@ def _task_detail(task_id: int) -> dict | None:
         # 「stage 已经是 review、progress 还停在 translated」的短暂错位。
         if values.get("stage") and detail["status"] == "running":
             detail["progress"] = max(detail["progress"], STAGE_PROGRESS.get(str(values["stage"]), 0))
-        if snapshot.next and "human_review" in snapshot.next:
+        if review_is_waiting(snapshot):
+            detail["translation_revision"] = translation_revision(values)
             detail["status"] = "waiting_human"
             detail["stage"] = "human_review"
             detail["progress"] = max(detail["progress"], 90)
@@ -266,7 +263,7 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         print(f"[Startup] checkpointer 初始化失败: {exc}")
 
-    print(f"[Startup] 四节点模型：{config.node_model_summary()}")
+    print(f"[Startup] 四节点配置路由计划：{config.node_model_summary()}")
     _plan = config.node_model_plan()
     _fallback = [f"{k}→{v['model']}" for k, v in _plan.items() if v["fallback"]]
     if _fallback:
@@ -481,6 +478,8 @@ async def api_task_events(task_id: int):
         "progress": detail["progress"],
         "message": "当前状态快照",
         "version": detail["version"],
+        "translation_revision": detail.get("translation_revision"),
+        "retry_count": detail["retry_count"],
     }
     if detail.get("review"):
         initial["review"] = detail["review"]
@@ -510,13 +509,19 @@ def api_resume_task(task_id: int, req: ResumeRequest):
             content={"success": False, "message": f"任务当前状态为 {row.get('status')}，不在等待人工审核"},
         )
 
-    decision: dict = {"approved": bool(req.approved)}
-    if req.edited_translation and req.edited_translation.strip():
+    graph_config = {"configurable": {"thread_id": str(task_id)}}
+    snapshot = get_workflow().get_state(graph_config)
+    if not review_is_waiting(snapshot) or req.translation_revision != translation_revision(snapshot.values):
+        return JSONResponse(status_code=409, content={"success": False, "message": "待审核的译文版本已变化，请刷新任务后重试"})
+
+    decision: dict = {"approved": req.approved, "translation_revision": req.translation_revision}
+    if req.approved and req.edited_translation and req.edited_translation.strip():
         decision["edited_translation"] = req.edited_translation.strip()
     if req.comment:
         decision["comment"] = req.comment.strip()
 
-    _submit(resume_task, task_id, decision)
+    if not submit_review(_get_executor(), task_id, decision):
+        return JSONResponse(status_code=409, content={"success": False, "message": "本轮审核已提交，请稍候"})
     return {"success": True, "status": "running"}
 
 

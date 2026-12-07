@@ -1,46 +1,23 @@
 <script setup>
-/**
- * 顶栏：品牌、后端连接状态、主题切换
- */
-const props = defineProps({
-    theme: { type: String, default: 'light' },
-    backendOnline: { type: Boolean, default: true }
-})
+import UiIcon from './UiIcon.vue'
 
-defineEmits(['toggle-theme'])
-
-const themeText = () => (props.theme === 'dark' ? '深色' : '浅色')
-const themeIcon = () => (props.theme === 'dark' ? '☾' : '☀')
+defineProps({ theme: String, online: Boolean })
+const emit = defineEmits(['toggle-theme'])
 </script>
 
 <template>
     <header class="app-header">
-        <div class="brand">
-            <span class="brand-mark" aria-hidden="true">译</span>
-            <span class="brand-name">译笔工作台</span>
-            <span class="brand-sep" aria-hidden="true">/</span>
-            <span class="brand-sub">多智能体翻译与审校</span>
-        </div>
-
-        <div class="header-right">
-            <span
-                class="backend"
-                :class="{ offline: !backendOnline }"
-                :title="backendOnline ? '后端 API 连接正常' : '后端 API 无法连接，请检查服务是否启动'"
-            >
-                <span class="backend-dot" aria-hidden="true"></span>
-                <span>{{ backendOnline ? '后端已连接' : '后端未连接' }}</span>
-            </span>
-
-            <button
-                class="btn btn-sm"
-                type="button"
-                :title="`当前主题：${themeText()}，点击切换`"
-                @click="$emit('toggle-theme')"
-            >
-                <span class="theme-icon" aria-hidden="true">{{ themeIcon() }}</span>
-                <span>{{ themeText() }}</span>
-            </button>
+        <div class="header-inner">
+            <div class="wordmark">
+                <span class="brand-mark"><UiIcon name="mark" :size="22" /></span>
+                <span>译笔<small>翻译工作台</small></span>
+            </div>
+            <div class="header-tools">
+                <span v-if="!online" class="connection-state" role="status"><i></i> 服务未连接</span>
+                <button class="btn btn-icon theme-toggle" :aria-label="theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'" :title="theme === 'dark' ? '切换到浅色模式' : '切换到深色模式'" type="button" @click="emit('toggle-theme')">
+                    <UiIcon :name="theme === 'dark' ? 'sun' : 'moon'" />
+                </button>
+            </div>
         </div>
     </header>
 </template>

@@ -111,8 +111,8 @@ export const api = {
     },
 
     /** 人工审核结果提交 */
-    resumeTask(id, { approved, edited_translation, comment }) {
-        const json = { approved }
+    resumeTask(id, { approved, translation_revision, edited_translation, comment }) {
+        const json = { approved, translation_revision }
         if (edited_translation) json.edited_translation = edited_translation
         if (comment) json.comment = comment
         return request(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST', json })

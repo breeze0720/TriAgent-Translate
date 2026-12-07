@@ -47,6 +47,7 @@ class ReviewResult(BaseModel):
 class ResumeRequest(BaseModel):
     """人工审核结果：通过 / 打回，可附带人工修改后的译文"""
     approved: bool = Field(..., description="是否通过审校")
+    translation_revision: int = Field(..., description="任务详情返回的待审核译文版本")
     edited_translation: str | None = Field(default=None, description="人工修改后的整篇译文；不填则沿用当前译文")
     comment: str | None = Field(default=None, max_length=2000, description="人工审核意见")
 

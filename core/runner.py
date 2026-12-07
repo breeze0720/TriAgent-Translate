@@ -25,7 +25,7 @@ from langgraph.types import Command
 import config
 import database
 from core.events import publish
-from workflow import STAGE_PROGRESS, build_initial_state, get_workflow
+from workflow import STAGE_PROGRESS, build_initial_state, get_workflow, translation_revision
 
 # 进程内正在执行的任务；用于阻止「同一个任务被 /retry 和恢复扫描同时跑」。
 _active_tasks: set[int] = set()
@@ -119,6 +119,8 @@ def _persist(task_id: int, values: dict, *, status: str | None = None, message: 
         "progress": progress,
         "message": message or _last_note(values),
         "version": version,
+        "translation_revision": translation_revision(values),
+        "retry_count": int(values.get("retry_count") or 0),
     }
     if review:
         # review 只在有数据时附带，SSE 前端可直接展示 4 维评分。
@@ -265,18 +267,30 @@ def execute_task(task_id: int, mode: str = "start") -> None:
         _release(task_id)
 
 
-def resume_task(task_id: int, decision: dict) -> None:
-    """人工审核恢复：用 Command(resume=decision) 让 human_review 节点继续执行。"""
+def review_is_waiting(snapshot) -> bool:
+    return any(task.name == "human_review" and task.interrupts for task in snapshot.tasks)
+
+
+def submit_review(executor: Executor, task_id: int, decision: dict) -> bool:
+    """Reserve synchronously so even a queued decision rejects duplicate submissions."""
     if not _acquire(task_id):
-        print(f"[runner] 任务 #{task_id} 正在执行，忽略重复 resume")
-        return
+        return False
+    try:
+        executor.submit(_resume_review, task_id, decision)
+    except Exception:
+        _release(task_id)
+        raise
+    return True
+
+
+def _resume_review(task_id: int, decision: dict) -> None:
+    """The caller owns the in-process reservation until the worker exits."""
     try:
         graph = get_workflow()
         graph_config = {"configurable": {"thread_id": str(task_id)}}
         snapshot = graph.get_state(graph_config)
-        if not snapshot.next:
-            # 可能已经被另一路 resume 处理完，幂等返回。
-            print(f"[runner] 任务 #{task_id} 没有待恢复的暂停点，忽略 resume")
+        if not review_is_waiting(snapshot) or decision["translation_revision"] != translation_revision(snapshot.values):
+            print(f"[runner] 任务 #{task_id} 待审核版本已变化，忽略旧决定")
             return
         database.update_task_runtime(task_id, status="running", stage="human_review", progress=90, error="")
         publish(

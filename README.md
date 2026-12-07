@@ -12,7 +12,7 @@ Supervisor（主控）
    └─ finalize     合并、评分落库、导出
 ```
 
-**技术栈**：FastAPI · LangGraph（`StateGraph` + `interrupt` + checkpointer）· DeepSeek / Qwen / GLM（四节点各配一个模型，异质模型互挑错）· MySQL（pymysql 连接池）· Vue 3 + Vite（三栏工作台，后端单端口托管）
+**技术栈**：FastAPI · LangGraph（`StateGraph` + `interrupt` + checkpointer）· DeepSeek / Qwen（四个专家节点分别路由，可选 GLM 审校）· MySQL（pymysql 连接池）· Vue 3 + Vite（PC 双语审校工作台，后端单端口托管）
 
 ---
 
@@ -29,8 +29,10 @@ python main.py
 # 浏览器打开 http://127.0.0.1:8001/app/
 ```
 
-`.env` 需要 `DEEPSEEK_API_KEY`、`QWEN_API_KEY`、`GLM_API_KEY`（四节点四模型要三家 key 都齐才是四个不同模型；缺哪家，对应节点按候选链降级并在启动日志打 `*`）以及 MySQL 连接信息。
-前端开发模式：`cd frontend && npm run dev`（Vite 代理 `/api` 到 8001），构建 `npm run build` 产出 `dist/` 由后端托管。
+`.env` 需要 `DEEPSEEK_API_KEY`、`QWEN_API_KEY` 和 MySQL 连接信息；`GLM_API_KEY` 仅用于可选的 GLM 路由或双模型审校。千问 AI 平台工作空间密钥使用 `https://maas.qianwenaiapi.com/compatible-mode/v1`。
+前端开发模式：进入 `frontend` 后执行 `npm run dev`（Vite 默认端口 5273，代理 `/api` 到 8001）；`npm run build` 产出 `dist/` 由后端托管。`npm test` 运行前端回归测试。
+
+PC 工作台以原文与译文对照为主；审校问题、术语表按需展开。只有明确标注且能匹配段落的问题才提供定位链接，润色版或人工版无法可靠对齐时按整篇对照。建议窗口宽度至少 1024 px。
 
 ---
 
@@ -52,44 +54,36 @@ python main.py
 | 断点续跑 | `SqliteSaver` 进程级单例，`thread_id = task_id`，每步自动存快照；重启后 `get_state()` 判断能否续跑 |
 | 人在环 | `human_review` 节点 `interrupt()` 挂起（`status=waiting_human, progress=90`），`Command(resume=...)` 恢复，人工修改的译文被采纳 |
 | 防死循环 | 重试计数在翻译节点**无条件自增**，条件边只做判断；有专门回归测试断言"最多 3 次" |
-| 纯函数条件边 | 条件边只返回下一节点名，绝不写库（写库在节点内做幂等 upsert） |
+| 纯函数条件边 | 条件边只返回下一节点名，绝不写库（由 runner 统一落库） |
 | 幂等落库 | 三表 `tasks / task_events / glossary`，唯一键 `(task_id, stage, version)` |
 | 实时进度 | SSE `/api/tasks/{id}/events`（`event: progress`），任务结束立即推终态快照再关闭 |
-| 四节点四模型 | 术语/翻译/审校/润色分别用不同模型（`provider:model` 配置）；缺 key 时按**每个节点自己的候选链**降级，并在启动日志标记，不静默 |
+| 专家节点模型路由 | 术语/翻译/审校/润色可分别选模型（`provider:model` 配置）；缺 key 时按**每个节点自己的候选链**降级，并在启动日志标记，不静默 |
 | 可选双审校投票 | `REVIEW_PROVIDERS=qwen,glm` 时审校并行问两家，每维取严、issues 并集、分差 ≥10 记分歧（默认关闭） |
 | 文档上传 | 支持 PDF / Word / Markdown / TXT：五道校验（白名单 → 体积 → zip 炸弹 → 解析 → 抽取结果）后转成 `source_text`，之后走**同一条**流水线 |
 | 单端口 | 后端所有 `/api/*` 之后挂 `StaticFiles(frontend/dist)`，`/app/` 打开工作台，前端路由刷新回退 index.html |
 
-### 3.1 四节点四模型：为什么不是"一个模型干四份活"
+### 3.1 默认模型分工
 
-```powershell
-# .env（已写好默认值，按需改）
-MODEL_TERMINOLOGY=glm:glm-4-flash      # 结构化抽取，量大、判错代价低 → 用便宜快模型
-MODEL_TRANSLATE=deepseek:deepseek-chat # 语言质量是核心指标 → 生成主力
-MODEL_REVIEW=qwen:qwen3.7-max          # 评判只调一次，但要求判断力 → 思考型
-MODEL_POLISH=glm:glm-4.6               # 长文改写，要语感 → 写作向
+```dotenv
+MODEL_TERMINOLOGY=qwen:qwen3.8-flash
+MODEL_TRANSLATE=deepseek:deepseek-flash
+MODEL_REVIEW=qwen:qwen3.7-plus
+MODEL_POLISH=qwen:qwen3.7-plus
+QWEN_THINKING=false
+DEEPSEEK_THINKING=false
 ```
 
-- **配置格式** `provider:model`，provider ∈ `deepseek / qwen / glm`（都是 OpenAI 兼容端点，一个客户端类通吃）。
-- **缺 key 不崩、也不静默**：每个节点有自己的降级候选链（`config.NODE_MODEL_FALLBACKS`），例如术语在没配 GLM 时降到 `qwen:qwen-turbo`、润色降到 `qwen:qwen-plus`；实际生效的四个模型会在启动日志和任务时间线的第一行打印，降级的模型带 `*`：
-
-  ```text
-  [Startup] 四节点模型：术语=qwen-turbo* · 翻译=deepseek-chat · 审校=qwen3.7-max · 润色=qwen-plus*
-  [init] 初始化：原文切分为 1 段，进入术语抽取；模型分工：术语=qwen-turbo* · 翻译=deepseek-chat · 审校=qwen3.7-max · 润色=qwen-plus*
-  ```
-
-- **客户端缓存 key 带 model**：`get_llm(provider, model, temperature)`，避免"术语用 glm-4-flash、润色用 glm-4.6"被错误复用成同一个客户端。
-- **`/status` 可核对**：`node_models` 字段直接返回四个节点实际生效的模型名。
-
-> 可选增强：想再加一层"评审可信度"，把 `REVIEW_PROVIDERS` 设成 `qwen,glm` 就开启双模型审校投票（两个 provider 都要有 key），合并规则在 `core/review_vote.py`（纯函数、13 个用例）。默认关闭，因为"四节点四模型"本身已经能讲清模型分工。
+- `deepseek-flash` 是 DeepSeek-V4.1-Flash-1017 的官方 API ID。术语、审校走结构化调用；审校和润色复用千问 Plus，但提示词和职责不同。只有审校给出具体问题且进入润色分支时才调用润色。
+- 模型配置格式是 `provider:model`，支持 `deepseek / qwen / glm`。未配置某个服务商时按节点候选降级；`/status` 的 `node_models` 是路由计划，实际调用与降级原因在任务的「执行流程」查看。
+- 可选 `REVIEW_PROVIDERS=qwen,glm` 启用双模型审校，需要两家密钥；默认留空。
 
 ## 4. 实测（2026-10-22 真实 API 调用）
 
 - **端到端**：270 字中文 → English，`terminology → translate → review → polish → finalize`，抽出 **15 个术语**，retry=1，最终评分 **91.25**。
-- **人工审核**：任务停在 `waiting_human / human_review / 90%`；`POST /api/tasks/{id}/resume` 带人工修改译文 → 继续跑完并**采用人工版本**。
+- **人工审核**：任务停在 `waiting_human / human_review / 90%`；`POST /api/tasks/{id}/resume` 必须携带任务详情中的 `translation_revision`。通过可采用人工编辑版；打回产生的新译文需重新审核。没有剩余预算时，被驳回的译文不能因为机器高分而通过。
 - **断点续跑**：在 review 阶段 `Stop-Process -Force` 杀进程，重启日志 `[runner] 恢复任务 #4（mode=resume）`，续跑完成 score 95.05，事件表含 `recovery`，崩溃前 history 无重复。
 - **测试**：`pytest -q` → **66 passed**（状态机、重试边界、checkpoint 恢复、术语一致性、四节点模型路由与降级 8 例、双模型投票合并 14 例、文档上传校验 19 例）。
-- **四节点四模型**：任务 #11（`客户反馈显示，新版登录页面在弱网环境下加载较慢…`）实际调用 **qwen-turbo（术语）→ deepseek-chat（翻译）→ qwen3.7-max（审校）→ qwen-plus（润色）** 四个不同模型，抽出 6 个术语，最终 94.0 分；时间线第一行即打印模型分工。
+- **节点级模型路由**：回归测试替换模型客户端，验证四个专家实际走各自配置，且模拟超时后按候选表切换；未用真实 Key 重跑。
 - **文档上传（2026-10-25）**：任务 #12 上传 `客户案例集.pdf`（2 页 → 847 字符）→ 4 段、20 术语、审校 **90.0**、retry=1 → done；任务 #13 上传 `员工手册.docx`（1229 字符）→ 17 段、20 术语、**89.15 分**、retry=1 → polish → done。复制粘贴走的是同一条流水线（时间线第一行的模型分工完全一致）。
 - **上传边界**：`.xlsx` → 400「不支持的文件格式」、0 字节 → 400「内容为空」、伪造 docx → 400「解析失败：File is not a zip file」、21 MB → 413「超过上限 20 MB」。
 
@@ -114,12 +108,12 @@ MODEL_POLISH=glm:glm-4.6               # 长文改写，要语感 → 写作向
 ├── upload_utils.py         # 上传五道防线的纯函数（白名单/体积/zip 炸弹/抽取结果/文件名消毒）
 ├── init_db.py              # 建表/初始数据
 ├── translate_agent.sql     # 建表语句（含索引与唯一键）
-├── frontend/               # Vue 3 + Vite 三栏工作台
+├── frontend/               # Vue 3 + Vite PC 双语审校工作台
 │   ├── src/App.vue         # 任务列表 / 详情 / SSE / 审核 / 术语 / 导出
 │   ├── src/components/     # 11 个组件（侧栏、对照、时间线、评分卡、新建任务…）
 │   ├── src/composables/    # useTheme / useNotifications / useTaskStream
 │   └── dist/               # 构建产物（后端托管用）
-├── tests/                  # 66 个 pytest 用例（7 个文件）
+├── tests/                  # pytest：工作流、模型路由、恢复、上传等
 └── docs/design/            # 设计文档（10 篇，含 3 个真实 bug 的前后对照）
 ```
 
@@ -132,7 +126,7 @@ MODEL_POLISH=glm:glm-4.6               # 长文改写，要语感 → 写作向
 | GET | `/api/tasks` | 任务列表（状态、阶段、评分、进度） |
 | GET | `/api/tasks/{id}` | 任务详情（译文四段、时间线、评分卡、issues） |
 | GET | `/api/tasks/{id}/events` | SSE 实时进度（结束立即推终态并关闭） |
-| POST | `/api/tasks/{id}/resume` | 人工审核后恢复（`approved`、`edited_translation`、`comment`） |
+| POST | `/api/tasks/{id}/resume` | 人工审核后恢复（`approved`、`translation_revision`、可选的 `edited_translation`、`comment`） |
 | POST | `/api/tasks/{id}/retry` | 失败重试 |
 | POST | `/api/tasks/{id}/glossary` | 运行中编辑/补充术语（任务已结束时返回 409，防被 runner 覆盖） |
 | GET | `/api/tasks/{id}/export?fmt=md|docx` | 导出 |
@@ -147,11 +141,24 @@ MODEL_POLISH=glm:glm-4.6               # 长文改写，要语感 → 写作向
 4. 质量回归集：固定 20 篇人工参考译文，量化 rubric 与人工评分的相关性；
 5. Docker Compose 一键起（api + mysql + 前端静态）。
 
-## 8. 已知限制
+## 8. 回归测试
+
+`python -m pytest -q` 默认不连接 MySQL 或外部模型。要验证真实 MySQL + SQLite 重启，在 PowerShell 执行：
+
+```powershell
+$env:RUN_MYSQL_RECOVERY = '1'
+python -m pytest -q tests/test_mysql_restart.py
+```
+
+测试要求本机 MySQL 账号可以创建和删除临时 schema；使用随机库名、临时 SQLite 文件和模拟模型。涵盖翻译途中进程退出、重新运行恢复扫描、待人工时重启、重复提交，以及导出采用人工版。
+
+模型调用在超时、网络错误、HTTP 408/429/5xx 时才按节点候选切换；鉴权/请求配置错误不盲目切换。开启双模型审校时仍按显式的投票配置调用，允许一个成员失败后用另一个成员的结果。
+
+## 9. 已知限制
 
 - **仅支持单进程**（SqliteSaver + 进程内 SSE 队列），`--workers>1` 不可用；
 - Qwen 思考型审校单次 30-60 秒，是端到端延迟主要来源；
-- `task_events` 版本号偶有跳号（checkpoint 已提交但 DB 未落库时进程被 kill），重放幂等已保证不出错，但时间线会出现空档；
+- `task_events` 版本号偶有跳号（checkpoint 已提交但 DB 未落库时进程被 kill），事件去重不代表跨存储原子写入或 LLM 恰好执行一次；中断节点可能重做，时间线可能有空档；
 - **扫描版/图片版 PDF 不支持**（pypdf 只能抽文字层，没接 OCR），会返回 400 并提示换文件或直接粘贴原文；
 - 上传只收 `.pdf/.docx/.md/.txt`：表格/幻灯片抽取后会丢结构，故意不做；
 - 邮件通知接口未做真实链路验证。

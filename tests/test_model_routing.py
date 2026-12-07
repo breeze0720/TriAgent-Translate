@@ -1,11 +1,5 @@
-"""
-四节点四模型的「路由与降级」测试。
-
-为什么这些用例重要：
-  "四个专家用四个模型"最容易变成配置写了四个、实际全走了同一个——
-  因为某一个 provider 的 key 没配、或者解析写错，程序照样能跑，看不出问题。
-  这些用例断言的是"配置 → 实际生效模型"的映射，以及缺 key 时必须显式标记降级（fallback=True）。
-"""
+"""四个专家节点的默认路由、客户端请求参数和缺密钥降级。"""
+from types import SimpleNamespace
 import pytest
 
 import config
@@ -22,11 +16,13 @@ def test_split_model_spec():
     assert config.split_model_spec(" Qwen:qwen-plus ") == ("qwen", "qwen-plus")
 
 
-def test_defaults_are_four_distinct_models():
-    """默认配置必须是四个不同的模型名，否则"四模型"就名不副实。"""
-    models = [config.split_model_spec(config.NODE_MODEL_DEFAULTS[n])[1] for n in ("terminology", "translate", "review", "polish")]
-    assert all(models), models
-    assert len(set(models)) == 4, f"默认四节点模型有重复: {models}"
+def test_default_experts_match_configured_roles():
+    assert config.NODE_MODEL_DEFAULTS == {
+        "terminology": "qwen:qwen3.8-flash",
+        "translate": "deepseek:deepseek-flash",
+        "review": "qwen:qwen3.7-plus",
+        "polish": "qwen:qwen3.7-plus",
+    }
 
 
 # ============================================
@@ -91,36 +87,41 @@ def test_missing_glm_key_falls_back_and_marks_it(monkeypatch):
     }, raising=False)
 
     plan = config.node_model_plan()
-    # 术语/润色配的是 GLM，没 key → 走各自节点的降级候选（术语用 qwen-turbo，润色用 qwen-plus），
-    # 保证"四个节点仍是四个不同模型"，且 fallback=True（不静默）
+    # 自定义 GLM 无 key 时，回到该角色的千问候选，并显式记录降级。
     assert plan["terminology"]["provider"] == "qwen"
-    assert plan["terminology"]["model"] == "qwen-turbo"
+    assert plan["terminology"]["model"] == "qwen3.8-flash"
     assert plan["terminology"]["fallback"] is True
     assert plan["terminology"]["requested"] == "glm:glm-4-flash"
-    assert plan["polish"]["model"] == "qwen-plus"
+    assert plan["polish"]["model"] == "qwen3.7-plus"
     assert plan["polish"]["fallback"] is True
     # 翻译/审校自己的 provider 有 key，不受影响
     assert plan["translate"]["fallback"] is False
     assert plan["review"]["fallback"] is False
 
 
-def test_only_two_providers_still_gives_four_distinct_models(monkeypatch):
-    """只有 DeepSeek + Qwen 两家 key 时，降级后仍然应该是四个不同模型（这是这次改动的核心目标）。"""
-    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "ds-key", raising=False)
-    monkeypatch.setattr(config, "DEEPSEEK_BASE_URL", "https://ds.example/v1", raising=False)
-    monkeypatch.setattr(config, "QWEN_API_KEY", "qw-key", raising=False)
-    monkeypatch.setattr(config, "QWEN_BASE_URL", "https://qw.example/v1", raising=False)
-    monkeypatch.setattr(config, "GLM_API_KEY", None, raising=False)
-    models = [info["model"] for info in config.node_model_plan().values()]
-    assert len(set(models)) == 4, models
+def test_default_experts_do_not_need_glm(all_keys, monkeypatch):
+    monkeypatch.setattr(config, "NODE_MODELS", config.NODE_MODEL_DEFAULTS)
+    monkeypatch.setattr(config, "GLM_API_KEY", None)
+    assert all(not info["fallback"] for info in config.node_model_plan().values())
+
+
+def test_missing_qwen_key_falls_back_to_current_deepseek(all_keys, monkeypatch):
+    monkeypatch.setattr(config, "NODE_MODELS", config.NODE_MODEL_DEFAULTS)
+    monkeypatch.setattr(config, "QWEN_API_KEY", None)
+    plan = config.node_model_plan()
+    assert all(info["model"] == "deepseek-flash" for info in plan.values())
+    assert [node for node, info in plan.items() if info["fallback"]] == [
+        "terminology", "review", "polish",
+    ]
 
 
 def test_no_keys_at_all_does_not_crash(monkeypatch):
     for attr in ("DEEPSEEK_API_KEY", "QWEN_API_KEY", "GLM_API_KEY"):
         monkeypatch.setattr(config, attr, None, raising=False)
+    monkeypatch.setattr(config, "NODE_MODELS", config.NODE_MODEL_DEFAULTS)
     plan = config.node_model_plan()
-    # 不抛异常，仍然返回"配置里写的模型"，由真正调用时报可读的鉴权错误
-    assert plan["translate"]["model"] == "deepseek-chat"
+    # 不抛异常，仍然返回配置的模型，由真正调用时报可读的鉴权错误。
+    assert plan["translate"]["model"] == "deepseek-flash"
     assert all(info["fallback"] is False for info in plan.values())
 
 
@@ -143,3 +144,43 @@ def test_llm_for_returns_client_with_expected_model(all_keys, monkeypatch):
     assert agent.llm_for("polish").model_name == "glm-4.6"
     # 两个都用 GLM provider，但模型不同 → 必须是两个不同的客户端实例（缓存 key 带 model）
     assert agent.llm_for("terminology") is not agent.llm_for("polish")
+
+
+def test_default_expert_requests_disable_thinking(all_keys, monkeypatch):
+    import agent
+    from models import Glossary, ReviewResult
+
+    calls = []
+    monkeypatch.setattr(config, "NODE_MODELS", config.NODE_MODEL_DEFAULTS)
+    monkeypatch.setattr(config, "REVIEW_PROVIDERS", [])
+    monkeypatch.setattr(agent, "_LLM_CACHE", {})
+
+    class MockChat:
+        def __init__(self, **kwargs):
+            self.request = kwargs
+
+        def with_structured_output(self, schema, *, method):
+            assert method == "function_calling"
+            result = Glossary(terms=[]) if schema is Glossary else ReviewResult(
+                fidelity=95, terminology=95, fluency=95, completeness=95,
+            )
+            return SimpleNamespace(invoke=lambda _: self.reply(schema, result))
+
+        def reply(self, schema, result):
+            calls.append((self.request["model"], self.request.get("extra_body"), schema))
+            return result
+
+        def invoke(self, _):
+            return self.reply(None, SimpleNamespace(content="Test translation"))
+
+    monkeypatch.setattr(agent, "ChatOpenAI", MockChat)
+    agent.extract_terms("测试", "中文", "English")
+    agent.translate_segment("测试", "中文", "English")
+    agent.review_translation("测试", "Test", "中文", "English")
+    agent.polish_translation("测试", "Test", ["style"], "中文", "English")
+    assert calls == [
+        ("qwen3.8-flash", {"enable_thinking": False}, Glossary),
+        ("deepseek-flash", {"thinking": {"type": "disabled"}}, None),
+        ("qwen3.7-plus", {"enable_thinking": False}, ReviewResult),
+        ("qwen3.7-plus", {"enable_thinking": False}, None),
+    ]

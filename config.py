@@ -20,13 +20,13 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 # ============================================
-# Qwen 模型配置（审校 Agent）
+# 千问 AI 平台（术语提取 / 审校 / 按需润色）
 # ============================================
-QWEN_MODEL_NAME = os.getenv("QWEN_MODEL_NAME", "qwen3.7-max")
+QWEN_MODEL_NAME = os.getenv("QWEN_MODEL_NAME", "qwen3.7-plus")
 QWEN_API_KEY = os.getenv("QWEN_API_KEY")
-QWEN_BASE_URL = os.getenv("QWEN_BASE_URL")
-# 审校要看完整原文+译文并输出结构化 JSON，给足超时；qwen3.7-max 是思考型模型，
-# 一部分 token 会花在 reasoning 上，所以 max_tokens 给到 8192，避免 JSON 被截断。
+QWEN_BASE_URL = os.getenv("QWEN_BASE_URL", "https://maas.qianwenaiapi.com/compatible-mode/v1")
+QWEN_THINKING = os.getenv("QWEN_THINKING", "false").strip().lower() in {"true", "1", "yes", "on"}
+# 审校需要阅读原文与译文，并返回结构化问题列表。
 QWEN_MAX_TOKENS = int(os.getenv("QWEN_MAX_TOKENS", "8192"))
 QWEN_TIMEOUT = int(os.getenv("QWEN_TIMEOUT", "180"))
 
@@ -70,11 +70,12 @@ def reviewer_model_names() -> list[str]:
 
 
 # ============================================
-# DeepSeek 模型配置（术语抽取 / 翻译 Agent / 润色 Agent）
+# DeepSeek 模型配置（主译及备用）
 # ============================================
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
 DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL")
-DEEPSEEK_MODEL_NAME = os.getenv("DEEPSEEK_MODEL_NAME", "deepseek-chat")
+DEEPSEEK_MODEL_NAME = os.getenv("DEEPSEEK_MODEL_NAME", "deepseek-flash")
+DEEPSEEK_THINKING = os.getenv("DEEPSEEK_THINKING", "false").strip().lower() in {"true", "1", "yes", "on"}
 DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "4096"))
 DEEPSEEK_TIMEOUT = int(os.getenv("DEEPSEEK_TIMEOUT", "180"))
 
@@ -146,20 +147,14 @@ CHECKPOINT_DB = os.getenv("CHECKPOINT_DB", str(BASE_DIR / "checkpoints.db"))
 
 
 # ============================================
-# 四节点四模型：按「能力」给每个专家配不同模型（provider:model）
+# 四个专家节点分别配置；默认审校与润色复用同一款模型。
 # ============================================
-# 为什么不是四个节点都用同一个模型：
-#   术语抽取 = 结构化抽取，量大但判错代价低 → 用最便宜的快模型；
-#   翻译     = 语言质量是核心指标 → 用擅长生成的主力模型；
-#   审校     = "评判"，只调一次，但要求判断力 → 用思考型模型（贵也值）；
-#   润色     = 长文改写，要求语感 → 用写作能力强的模型。
-# 四者用同一模型当然能跑，但那是"一个模型干四份活"；分开配置才能讲清"为什么是这个模型"。
 # 格式 provider:model，provider ∈ deepseek / qwen / glm；只写 provider 时用它自己的默认模型名。
 NODE_MODEL_DEFAULTS = {
-    "terminology": "glm:glm-4-flash",
-    "translate": "deepseek:deepseek-chat",
-    "review": "qwen:qwen3.7-max",
-    "polish": "glm:glm-4.6",
+    "terminology": "qwen:qwen3.8-flash",
+    "translate": "deepseek:deepseek-flash",
+    "review": "qwen:qwen3.7-plus",
+    "polish": "qwen:qwen3.7-plus",
 }
 
 NODE_MODELS = {
@@ -172,13 +167,12 @@ NODE_MODELS = {
 # 配置的 provider 没配 key 时的兜底顺序
 PROVIDER_FALLBACK_ORDER = ["deepseek", "qwen", "glm"]
 
-# 每个节点自己的降级候选：即使只有两家 key，也尽量让「四个节点四个不同模型」。
-# 顺序即优先级：术语抽取用便宜快模型，润色用偏写作的模型。
+# 自定义模型不可用时先回到该节点的默认模型，失败时可再尝试另一供应商。
 NODE_MODEL_FALLBACKS = {
-    "terminology": ["qwen:qwen-turbo", "deepseek:deepseek-chat"],
-    "translate": ["deepseek:deepseek-chat", "qwen:qwen-plus"],
-    "review": ["qwen:qwen3.7-max", "deepseek:deepseek-chat"],
-    "polish": ["qwen:qwen-plus", "deepseek:deepseek-chat"],
+    "terminology": [NODE_MODEL_DEFAULTS["terminology"], NODE_MODEL_DEFAULTS["translate"]],
+    "translate": [NODE_MODEL_DEFAULTS["translate"], NODE_MODEL_DEFAULTS["review"]],
+    "review": [NODE_MODEL_DEFAULTS["review"], NODE_MODEL_DEFAULTS["translate"]],
+    "polish": [NODE_MODEL_DEFAULTS["polish"], NODE_MODEL_DEFAULTS["translate"]],
 }
 
 PROVIDER_DEFAULT_MODEL = {
@@ -239,14 +233,14 @@ def resolve_node_model(node: str) -> dict:
       requested 是配置里写的，provider/model 是实际生效的——两者不同就说明发生了降级，
       启动日志会把这件事打印出来（不静默降级，否则"我明明配了四个模型"会变成幻觉）。
     """
-    requested = NODE_MODELS.get(node) or NODE_MODEL_DEFAULTS.get(node) or "deepseek:deepseek-chat"
+    requested = NODE_MODELS.get(node) or NODE_MODEL_DEFAULTS.get(node) or "deepseek"
     provider, model = split_model_spec(requested)
     try:
         available = provider_available(provider)
     except Exception:
         available = False
     if not available:
-        # 先走该节点自己的降级候选（尽量让四个节点用上四个不同模型），
+        # 先走该节点自己的降级候选，
         # 再走全局 provider 兜底顺序。
         for alt_spec in NODE_MODEL_FALLBACKS.get(node, []):
             alt_provider, alt_model = split_model_spec(alt_spec)
@@ -292,7 +286,7 @@ def node_model_plan() -> dict:
 
 
 def node_model_summary() -> str:
-    """一行日志：术语=glm-4-flash · 翻译=deepseek-chat · 审校=qwen3.7-max · 润色=glm-4.6"""
+    """用于启动日志的节点路由摘要；* 表示解析配置时已降级。"""
     cn = {"terminology": "术语", "translate": "翻译", "review": "审校", "polish": "润色"}
     parts = []
     for node, info in node_model_plan().items():

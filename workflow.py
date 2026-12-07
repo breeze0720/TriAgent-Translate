@@ -58,7 +58,8 @@ class TranslationState(TypedDict, total=False):
     polished: str               # 润色节点输出
     review: dict                # 4 维评分 + overall + issues + needs_retranslation
     review_unavailable: bool    # 审校结构化输出不可用（不允许静默给 50 分）
-    human_decision: dict | None  # {approved, edited, comment, at}
+    translation_revision: int  # 只在生成/润色候选译文时更新，不受术语表编辑影响
+    human_decision: dict | None  # {approved, edited, comment, at, translation_revision}
 
     # ---- 运行控制 ----
     retry_count: int
@@ -99,8 +100,8 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _history(stage: str, note: str) -> dict:
-    return {"stage": stage, "at": _now_iso(), "note": note}
+def _history(stage: str, note: str, **metadata) -> dict:
+    return {"stage": stage, "at": _now_iso(), "note": note, **metadata}
 
 
 def split_segments(source_text: str, max_chars: int | None = None) -> list[dict]:
@@ -178,6 +179,20 @@ def _version_bump(state: TranslationState) -> int:
 # 条件边用的纯决策函数（全部只读 state，返回节点名）
 # ============================================
 
+def translation_revision(state: TranslationState) -> int:
+    # Old waiting checkpoints lack the field. A disjoint negative namespace
+    # gives them a stable identifier without a schema migration.
+    return int(state.get("translation_revision") or -1 - int(state.get("retry_count") or 0))
+
+
+def _current_decision(state: TranslationState) -> dict:
+    decision = state.get("human_decision") or {}
+    revision = decision.get("translation_revision")
+    if revision is None:
+        return decision if "translation_revision" not in state else {}
+    return decision if revision == translation_revision(state) else {}
+
+
 def decide_after_review(state: TranslationState) -> Literal["translate", "polish", "human_review", "finalize"]:
     """
     审校之后的决策。注意这是纯函数：不写库、不改 state，只返回下一跳。
@@ -187,7 +202,7 @@ def decide_after_review(state: TranslationState) -> Literal["translate", "polish
     retry = int(state.get("retry_count") or 0)
     max_retries = int(state.get("max_retries") or config.MAX_RETRY)
     human_enabled = bool(state.get("enable_human_review"))
-    human_done = bool(state.get("human_decision"))
+    human_done = bool(_current_decision(state))
     unavailable = bool(state.get("review_unavailable") or review.get("unavailable"))
 
     if unavailable:
@@ -211,14 +226,14 @@ def decide_after_review(state: TranslationState) -> Literal["translate", "polish
 
 def decide_after_polish(state: TranslationState) -> Literal["human_review", "finalize"]:
     """润色完成：如果用户开了人工审核且还没审核过，先给人看润色后的版本。"""
-    if state.get("enable_human_review") and not state.get("human_decision"):
+    if state.get("enable_human_review") and not _current_decision(state):
         return "human_review"
     return "finalize"
 
 
 def decide_after_human(state: TranslationState) -> Literal["translate", "finalize"]:
     """人工审核结果：通过 → 收尾；驳回且还有重试预算 → 重译；否则失败收尾。"""
-    decision = state.get("human_decision") or {}
+    decision = _current_decision(state)
     if decision.get("approved"):
         return "finalize"
     retry = int(state.get("retry_count") or 0)
@@ -262,7 +277,7 @@ def supervisor_node(state: TranslationState) -> dict:
             "stage": next_stage,
             "status": "running",
             "version": version,
-            "history": [_history("supervisor", note)],
+            "history": [_history("supervisor", note, from_stage=stage, next_stage=next_stage, version=version)],
         }
 
     # 终态优先判断：即使 state 被裁剪过（例如只看终态快照），也不能再被「初始化」逻辑拉回去。
@@ -279,7 +294,7 @@ def supervisor_node(state: TranslationState) -> dict:
         segments = split_segments(state.get("source_text", ""))
         update = go(
             "terminology",
-            f"初始化：原文切分为 {len(segments)} 段，进入术语抽取；模型分工：{config.node_model_summary()}",
+            f"初始化：原文切分为 {len(segments)} 段，进入术语抽取",
         )
         update["segments"] = segments
         return update
@@ -299,19 +314,18 @@ def supervisor_node(state: TranslationState) -> dict:
         note = (
             f"审校总分 {review.get('overall', 0)}，问题 {len(review.get('issues') or [])} 条"
             f"（重试 {state.get('retry_count', 0)}/{state.get('max_retries', config.MAX_RETRY)}）"
-            f" → {next_stage}"
         )
         if state.get("review_unavailable"):
-            note = "审校不可用，降级决策 → " + next_stage
+            note = "未获得可用的审校结果，按降级规则处理"
         return go(next_stage, note)
 
     if stage == "polished":
-        return go(decide_after_polish(state), "润色完成，进入人工审核/收尾")
+        return go(decide_after_polish(state), "润色完成")
 
     if stage == "human_resolved":
         next_stage = decide_after_human(state)
         decision = state.get("human_decision") or {}
-        note = "人工审核通过 → 收尾" if decision.get("approved") else f"人工审核驳回 → {next_stage}"
+        note = "人工审核通过" if decision.get("approved") else "人工审核驳回"
         return go(next_stage, note)
 
     # 兜底：未知阶段直接去收尾，避免图卡死。
@@ -322,6 +336,7 @@ def supervisor_node(state: TranslationState) -> dict:
 # 节点：terminology（术语专家）
 # ============================================
 
+@agent.with_model_history
 def terminology_node(state: TranslationState) -> dict:
     """
     抽取领域术语 + 固定译法，一次 LLM 调用。
@@ -330,6 +345,7 @@ def terminology_node(state: TranslationState) -> dict:
     """
     version = _version_bump(state)
     glossary: list[dict] = []
+    outcome = "complete"
     try:
         glossary = agent.extract_terms(
             source_text=state.get("source_text", ""),
@@ -342,6 +358,7 @@ def terminology_node(state: TranslationState) -> dict:
         if not glossary:
             note = "术语抽取完成：未发现需固定的术语，空表继续"
     except Exception as exc:
+        outcome = "degraded"
         note = f"术语抽取失败（{type(exc).__name__}），降级为空术语表继续"
         print(f"[工作流] {note}: {exc}")
 
@@ -349,7 +366,7 @@ def terminology_node(state: TranslationState) -> dict:
         "glossary": normalize_glossary(glossary),
         "stage": "terminology_done",
         "version": version,
-        "history": [_history("terminology", note)],
+        "history": [_history("terminology", note, outcome=outcome, version=version)],
     }
 
 
@@ -357,6 +374,7 @@ def terminology_node(state: TranslationState) -> dict:
 # 节点：translate（翻译专家）
 # ============================================
 
+@agent.with_model_history
 def translate_node(state: TranslationState) -> dict:
     """
     分段翻译，并注入术语表（首译）或审校意见（重译）。
@@ -406,12 +424,15 @@ def translate_node(state: TranslationState) -> dict:
     return {
         "translations": translated,
         "translation": translation,
+        "translation_revision": version,
+        "human_decision": None,
+        "polished": "",
         "retry_count": retry_count,
         "stage": "translated",
         "status": "running",
         "version": version,
         "error": "",
-        "history": [_history("translate", note)],
+        "history": [_history("translate", note, version=version)],
     }
 
 
@@ -437,6 +458,7 @@ def _review_note(review: dict) -> str:
     return f"审校完成：总分 {review.get('overall')}，问题 {len(review.get('issues') or [])} 条"
 
 
+@agent.with_model_history
 def review_node(state: TranslationState) -> dict:
     """
     结构化审校（4 维评分 + issues）。
@@ -476,7 +498,7 @@ def review_node(state: TranslationState) -> dict:
         "stage": "reviewed",
         "status": "running",
         "version": version,
-        "history": [_history("review", note)],
+        "history": [_history("review", note, outcome="degraded" if unavailable else "complete", version=version)],
     }
 
 
@@ -484,6 +506,7 @@ def review_node(state: TranslationState) -> dict:
 # 节点：polish（润色专家）
 # ============================================
 
+@agent.with_model_history
 def polish_node(state: TranslationState) -> dict:
     """只在审校给出具体 issues 时做定向修改，不再整篇重译（省 token 且避免改坏已通过的句子）。"""
     version = _version_bump(state)
@@ -496,7 +519,7 @@ def polish_node(state: TranslationState) -> dict:
             "polished": current,
             "stage": "polished",
             "version": version,
-            "history": [_history("polish", "审校无具体问题，跳过润色")],
+            "history": [_history("polish", "审校无具体问题，跳过润色", outcome="skipped", version=version)],
         }
 
     polished = agent.polish_translation(
@@ -510,9 +533,11 @@ def polish_node(state: TranslationState) -> dict:
     return {
         "polished": polished,
         "translation": polished,  # 最终交付使用润色后的版本
+        "translation_revision": version,
+        "human_decision": None,
         "stage": "polished",
         "version": version,
-        "history": [_history("polish", f"定向润色完成：处理 {len(issues)} 条问题")],
+        "history": [_history("polish", f"定向润色完成：处理 {len(issues)} 条问题", version=version)],
     }
 
 
@@ -530,6 +555,7 @@ def human_review_node(state: TranslationState) -> dict:
     version = _version_bump(state)
     payload = {
         "type": "human_review",
+        "translation_revision": translation_revision(state),
         "task_id": state.get("task_id"),
         "source_lang": state.get("source_lang"),
         "target_lang": state.get("target_lang"),
@@ -545,7 +571,7 @@ def human_review_node(state: TranslationState) -> dict:
         decision = {"approved": bool(decision)}
 
     approved = bool(decision.get("approved"))
-    edited = str(decision.get("edited_translation") or "").strip()
+    edited = str(decision.get("edited_translation") or "").strip() if approved else ""
     comment = str(decision.get("comment") or "").strip()
     final_translation = edited or state.get("translation", "")
 
@@ -556,12 +582,15 @@ def human_review_node(state: TranslationState) -> dict:
         note += f"：{comment[:100]}"
 
     return {
-        "human_decision": {"approved": approved, "edited": bool(edited), "comment": comment, "at": _now_iso()},
+        "human_decision": {
+            "approved": approved, "edited": bool(edited), "comment": comment, "at": _now_iso(),
+            "translation_revision": translation_revision(state),
+        },
         "translation": final_translation,
         "stage": "human_resolved",
         "status": "running",
         "version": version,
-        "history": [_history("human_review", note)],
+        "history": [_history("human_review", note, version=version)],
     }
 
 
@@ -579,7 +608,7 @@ def finalize_node(state: TranslationState) -> dict:
     translation = str(state.get("translation") or "").strip()
     review = state.get("review") or {}
     overall = float(review.get("overall") or 0.0)
-    human = state.get("human_decision") or {}
+    human = _current_decision(state)
     unavailable = bool(state.get("review_unavailable") or review.get("unavailable"))
     retry_count = int(state.get("retry_count") or 0)
 
@@ -587,10 +616,12 @@ def finalize_node(state: TranslationState) -> dict:
         status, error = "failed", "最终译文为空"
     elif human.get("approved") is True:
         status, error = "done", ""
-    elif overall >= config.PASS_SCORE and not unavailable:
-        status, error = "done", ""
     elif human.get("approved") is False:
         status, error = "failed", "人工审核驳回，且已无剩余重试次数"
+    elif state.get("enable_human_review"):
+        status, error = "failed", "当前译文版本未通过人工审核"
+    elif overall >= config.PASS_SCORE and not unavailable:
+        status, error = "done", ""
     elif unavailable:
         status, error = "failed", "审校模型持续不可用，任务未通过质量校验"
     else:
@@ -604,7 +635,7 @@ def finalize_node(state: TranslationState) -> dict:
         "stage": "final",
         "error": error,
         "version": version,
-        "history": [_history("finalize", note)],
+        "history": [_history("finalize", note, outcome="complete" if status == "done" else "failed", version=version)],
     }
 
 

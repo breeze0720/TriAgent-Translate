@@ -1,294 +1,57 @@
 <script setup>
-/**
- * 阶段时间线：terminology → translate → review → polish → human_review → finalize
- * 数据来自 detail.history（stage, at, note）；当前阶段高亮并显示耗时。
- */
 import { computed } from 'vue'
-import {
-    STAGES,
-    formatDuration,
-    formatTime,
-    isFailedStatus,
-    isPipelineStage,
-    isSettledStatus,
-    normalizeStage
-} from '../utils/format'
+import UiIcon from './UiIcon.vue'
+import { formatTime, normalizeStage, stageLabel } from '../utils/format.js'
+import { executionRecords, executionSteps, MODEL_STEPS } from '../utils/flow.js'
 
-const props = defineProps({
-    history: { type: Array, default: () => [] },
-    currentStage: { type: String, default: '' },
-    status: { type: String, default: '' },
-    progress: { type: Number, default: 0 },
-    message: { type: String, default: '' }
-})
-
-const normalize = (value) => String(value || '').toLowerCase()
-
-const entries = computed(() => {
-    const records = props.history || []
-    // 同一阶段可能因重试出现多次，取最后一次；supervisor/init/glossary 等非流水线阶段忽略
-    const latest = new Map()
-    for (const item of records) {
-        const raw = item?.stage
-        if (!isPipelineStage(raw)) continue
-        latest.set(normalizeStage(raw), item)
-    }
-
-    const current = normalizeStage(props.currentStage)
-    const currentIndex = STAGES.findIndex((stage) => stage.key === current)
-    const completed = ['completed', 'done'].includes(normalize(props.status))
-
-    let previousAt = null
-    return STAGES.map((stage, index) => {
-        const record = latest.get(stage.key)
-        const at = record?.at ? new Date(record.at).getTime() : NaN
-        let duration = null
-        if (Number.isFinite(at)) {
-            if (previousAt !== null) duration = at - previousAt
-            previousAt = at
-        }
-
-        let state = 'pending'
-        if (record) {
-            state = completed ? 'done' : index === currentIndex ? 'active' : 'done'
-        } else if (index === currentIndex) {
-            state = 'active'
-        } else if (currentIndex >= 0 && index < currentIndex) {
-            state = 'skipped'
-        }
-
-        return {
-            ...stage,
-            at: Number.isFinite(at) ? at : null,
-            note: record?.note || record?.message || '',
-            duration,
-            state
-        }
-    })
-})
-
-// 当前阶段色调：运行中强调色 / 待人工琥珀 / 失败红
-const activeTone = computed(() => {
-    if (isFailedStatus(props.status)) return 'danger'
-    const status = normalize(props.status)
-    if (status === 'waiting_human' || status === 'awaiting_human') return 'warn'
-    return 'accent'
-})
-
-const currentLabel = computed(() => {
-    const status = normalize(props.status)
-    if (isSettledStatus(props.status) && status !== 'waiting_human' && status !== 'awaiting_human') {
-        return status === 'completed' || status === 'done' ? '流水线已结束' : '流水线中断'
-    }
-    const found = entries.value.find((stage) => stage.state === 'active')
-    return found ? `当前阶段：${found.label}` : '等待开始'
-})
+const props = defineProps({ detail: { type: Object, required: true }, snapshot: Object, reconnecting: Boolean })
+const stages = computed(() => executionSteps(props.detail, props.snapshot))
+const records = computed(() => executionRecords(props.detail))
+const labels = { idle: '未执行', active: '进行中', complete: '已完成', skipped: '已跳过', disabled: '未启用', waiting: '待确认', unknown: '未记录', degraded: '降级处理', failed: '失败' }
+const label = (stage) => ({ glossary: '术语表', supervisor: '主控调度', recovery: '断点恢复', init: '初始化', human_resolved: '人工审核', failed: '执行失败' }[stage] || stageLabel(stage))
+function nextLabel(record) {
+    if (record.next_stage === 'translate' && ['reviewed', 'human_resolved'].includes(record.from_stage)) return '重译'
+    return label(record.next_stage)
+}
+function reason(code) {
+    return ({ primary: '', provider_unavailable: '首选服务未配置', parallel_vote: '并行审校', TimeoutError: '调用超时', APITimeoutError: '调用超时', APIConnectionError: '连接失败', ConnectionError: '连接失败', ReviewUnavailableError: '未获得有效审校结果' }[code] ?? code) || ''
+}
 </script>
 
 <template>
-    <section class="card">
-        <header class="card-head">
-            <h2 class="card-title">阶段时间线</h2>
-            <span class="card-hint">{{ currentLabel }}</span>
-            <span class="timeline-progress mono">{{ Math.round(progress) }}%</span>
-        </header>
-
-        <div class="card-body">
-            <div v-if="message" class="stage-live">
-                <span class="dot" aria-hidden="true"></span>{{ message }}
-            </div>
-
-            <ol class="timeline">
-                <li
-                    v-for="stage in entries"
-                    :key="stage.key"
-                    class="stage"
-                    :class="[stage.state, `tone-${activeTone}`]"
-                >
-                    <span class="stage-dot" aria-hidden="true"></span>
-                    <div class="stage-main">
-                        <div class="stage-line">
-                            <span class="stage-name">{{ stage.label }}</span>
-                            <span class="stage-key mono">{{ stage.key }}</span>
-                            <span v-if="stage.at" class="stage-time mono">{{ formatTime(stage.at) }}</span>
-                            <span v-if="stage.duration !== null" class="stage-dur mono">
-                                {{ formatDuration(stage.duration) }}
-                            </span>
-                        </div>
-                        <p v-if="stage.note" class="stage-note">{{ stage.note }}</p>
-                        <p v-else-if="stage.state === 'active'" class="stage-note muted">
-                            {{
-                                normalize(status) === 'waiting_human' || normalize(status) === 'awaiting_human'
-                                    ? '等待人工确认'
-                                    : '进行中…'
-                            }}
-                        </p>
-                        <p v-else-if="stage.state === 'pending'" class="stage-note faint">{{ stage.desc }}</p>
-                    </div>
-                </li>
+    <section class="execution-flow" aria-label="执行流程">
+        <details class="run-log">
+            <summary><UiIcon name="clock" :size="17" /><strong>执行流程</strong><span class="flow-hint">分工与运行记录</span><UiIcon class="disclosure-arrow" name="down" :size="15" /></summary>
+            <ol class="flow-roles">
+                <li v-for="step in stages" :key="step.key"><strong>{{ step.label }}</strong><span>{{ step.desc }}</span></li>
             </ol>
-
-            <p v-if="!history.length" class="timeline-empty">暂无阶段记录，任务开始后会在此实时展示。</p>
-        </div>
+            <div class="run-log-content">
+                <p class="flow-note">LangGraph 主控根据状态调度，不调用大模型。低分可重译；有具体问题才润色。以下按实际执行顺序记录。</p>
+                <p v-if="reconnecting" class="tool-note">实时连接正在恢复。</p>
+                <p v-if="!records.length" class="tool-note">暂无运行记录。</p>
+                <ol v-else class="run-list" aria-label="运行记录">
+                    <li v-for="(record, index) in records" :key="index">
+                        <span class="log-stage">{{ label(record.stage) }}</span>
+                        <div class="log-content">
+                            <p>{{ record.note || record.message }}</p>
+                            <p v-if="record.next_stage" class="log-model">下一步：{{ nextLabel(record) }}</p>
+                            <ul v-if="record.model_attempts?.length" class="log-models" aria-label="实际模型路由记录">
+                                <li v-for="attempt in record.model_attempts" :key="[attempt.provider, attempt.model, attempt.outcome, attempt.reason, attempt.fallback].join('|')">
+                                    <code>{{ attempt.provider }} / {{ attempt.model }}</code>
+                                    <span>{{ attempt.outcome === 'failed' ? '尝试失败' : attempt.fallback ? '切换后返回' : '已返回' }}<template v-if="reason(attempt.reason)"> · {{ reason(attempt.reason) }}</template><template v-if="attempt.count > 1"> · {{ attempt.count }} 次</template></span>
+                                </li>
+                            </ul>
+                            <p v-else-if="MODEL_STEPS.has(normalizeStage(record.stage)) && record.outcome !== 'skipped'" class="log-model">未记录实际模型</p>
+                        </div>
+                        <time v-if="formatTime(record.at || record.created_at)">{{ formatTime(record.at || record.created_at) }}</time>
+                    </li>
+                </ol>
+            </div>
+        </details>
+        <ol class="flow-steps" aria-label="节点状态">
+            <li v-for="step in stages" :key="step.key" :data-state="step.state" :aria-current="['waiting', 'active'].includes(step.state) ? 'step' : undefined" :title="step.desc">
+                <span>{{ step.label }}</span><small>{{ labels[step.state] }}</small>
+            </li>
+        </ol>
     </section>
 </template>
-
-<style scoped>
-.timeline-progress {
-    margin-left: auto;
-    color: var(--muted);
-    font-size: 11.5px;
-}
-
-.stage-live {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-bottom: 10px;
-    padding: 6px 9px;
-    border: 1px solid var(--accent-border);
-    border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 11.5px;
-}
-
-.stage-live .dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-}
-
-.timeline {
-    position: relative;
-    padding-left: 20px;
-}
-
-.timeline::before {
-    position: absolute;
-    top: 7px;
-    bottom: 9px;
-    left: 4px;
-    width: 1px;
-    background: var(--border);
-    content: '';
-}
-
-.stage {
-    position: relative;
-    padding: 5px 0 7px;
-}
-
-.stage + .stage {
-    margin-top: 2px;
-}
-
-.stage-dot {
-    position: absolute;
-    top: 7px;
-    left: -20px;
-    width: 9px;
-    height: 9px;
-    border: 1px solid var(--border-strong);
-    border-radius: 50%;
-    background: var(--panel);
-}
-
-.stage.done .stage-dot {
-    border-color: var(--accent);
-    background: var(--accent);
-}
-
-.stage.active .stage-dot {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-ring);
-}
-
-.stage.active.tone-warn .stage-dot {
-    border-color: var(--warn);
-    box-shadow: 0 0 0 3px var(--warn-soft);
-}
-
-.stage.active.tone-danger .stage-dot {
-    border-color: var(--danger);
-    box-shadow: 0 0 0 3px var(--danger-soft);
-}
-
-.stage.skipped .stage-dot {
-    border-style: dashed;
-}
-
-.stage-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 8px;
-}
-
-.stage-name {
-    color: var(--muted);
-    font-size: 12.5px;
-    font-weight: 500;
-}
-
-.stage.done .stage-name {
-    color: var(--text-2);
-}
-
-.stage.active .stage-name {
-    color: var(--text);
-    font-weight: 600;
-}
-
-.stage-key {
-    color: var(--faint);
-    font-size: 10.5px;
-}
-
-.stage-time,
-.stage-dur {
-    color: var(--faint);
-    font-size: 10.5px;
-}
-
-.stage-dur {
-    padding: 0 5px;
-    border-radius: 4px;
-    background: var(--panel-2);
-}
-
-.stage-note {
-    margin-top: 3px;
-    color: var(--muted);
-    font-size: 11.5px;
-    line-height: 1.6;
-}
-
-.stage-note.muted {
-    color: var(--faint);
-}
-
-.stage-note.faint {
-    color: var(--faint);
-    opacity: 0.75;
-}
-
-.stage.active .stage-note {
-    color: var(--accent);
-}
-
-.stage.active.tone-warn .stage-note {
-    color: var(--warn);
-}
-
-.stage.active.tone-danger .stage-note {
-    color: var(--danger);
-}
-
-.timeline-empty {
-    margin-top: 6px;
-    color: var(--faint);
-    font-size: 11.5px;
-}
-</style>

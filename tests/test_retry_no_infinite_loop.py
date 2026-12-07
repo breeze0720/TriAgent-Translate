@@ -187,15 +187,29 @@ def test_human_review_interrupts_and_resumes(monkeypatch):
     assert any(item["stage"] == "human_review" for item in final["history"])
 
 
-def test_human_reject_triggers_retry_then_finalize(monkeypatch):
+def test_human_reject_routes_new_revision_back_to_review(monkeypatch):
     calls = _patch_agents(monkeypatch, _pass_review())
     graph = _compile_graph()
-    graph_config = {"configurable": {"thread_id": "human-reject-test"}}
-
-    graph.invoke(_initial_state(enable_human_review=True), config=graph_config)
-    final = graph.invoke(Command(resume={"approved": False, "comment": "重译"}), config=graph_config)
-
-    # 人工驳回 + 还有重试预算 → 再翻译一次；human_decision 已存在，不会再次 interrupt
+    cfg = {"configurable": {"thread_id": "human-reject-test"}}
+    first = graph.invoke(_initial_state(enable_human_review=True), config=cfg)
+    staged = graph.invoke(Command(resume={"approved": False, "comment": "重译"}), config=cfg)
     assert calls["translate"] == 2
-    assert final["status"] == "done"  # 第二次翻译通过审校且不再人工拦截
-    assert final["human_decision"]["approved"] is False
+    assert "__interrupt__" in staged
+    assert staged["translation_revision"] > first["translation_revision"]
+    assert staged["human_decision"] is None
+    final = graph.invoke(Command(resume={"approved": True, "edited_translation": "人工定稿"}), config=cfg)
+    assert final["status"] == "done"
+    assert final["translation"] == "人工定稿"
+    assert final["human_decision"]["translation_revision"] == staged["translation_revision"]
+
+
+def test_high_score_cannot_override_rejection_at_budget_limit(monkeypatch):
+    _patch_agents(monkeypatch, _pass_review())
+    graph = _compile_graph()
+    cfg = {"configurable": {"thread_id": "human-exhausted"}}
+    initial = dict(_initial_state(enable_human_review=True), max_retries=1)
+    graph.invoke(initial, config=cfg)
+    final = graph.invoke(Command(resume={"approved": False, "edited_translation": "不要采用"}), config=cfg)
+    assert final["status"] == "failed"
+    assert "驳回" in final["error"]
+    assert final["translation"] != "不要采用"

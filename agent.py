@@ -9,16 +9,25 @@ agent.py - 四个专家节点背后的 LLM 能力
 3. 润色只针对审校给出的具体 issues 做定向修改，不再整篇重译；
 4. LLM 客户端懒加载：import 本模块不应要求 API key 可用（pytest 才能离线跑状态机测试）。
 """
+import logging
 import smtplib
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from functools import wraps
 from email.mime.text import MIMEText
 
+from langchain_core.exceptions import OutputParserException
 from langchain_openai import ChatOpenAI
+from openai import APIConnectionError, APIStatusError
 
 import config
 from core.review_vote import merge_reviews, summarize_vote
 from models import Glossary, ReviewResult
+from pydantic import ValidationError
+
+# Use the server logger so actual model decisions are visible at the default Uvicorn level.
+logger = logging.getLogger("uvicorn.error.translation.models")
 
 
 class ReviewUnavailableError(RuntimeError):
@@ -41,7 +50,7 @@ def get_llm(provider: str, model: str, temperature: float = 0.2) -> ChatOpenAI:
     按 (provider, model, temperature) 缓存客户端。
 
     为什么要缓存：每节点一个模型意味着同时存在多个客户端，不缓存会每次调用都新建连接池；
-    但缓存 key 必须带上 model，否则"术语用 glm-4-flash、润色用 glm-4.6"会被错误地复用成同一个客户端。
+    缓存 key 带上 model，避免同一供应商下不同模型被错误复用。
     """
     key = (provider, model, temperature)
     with _LLM_LOCK:
@@ -52,6 +61,12 @@ def get_llm(provider: str, model: str, temperature: float = 0.2) -> ChatOpenAI:
                 raise RuntimeError(
                     f"{provider} 未配置 API Key：请在 .env 里补 {provider.upper()}_API_KEY / {provider.upper()}_BASE_URL"
                 )
+            # 将各家开关放进实际请求体，而不是依赖模型默认值。
+            extra_body = None
+            if provider == "qwen":
+                extra_body = {"enable_thinking": config.QWEN_THINKING}
+            elif provider == "deepseek":
+                extra_body = {"thinking": {"type": "enabled" if config.DEEPSEEK_THINKING else "disabled"}}
             llm = ChatOpenAI(
                 model=model,
                 api_key=cred["api_key"],
@@ -59,6 +74,8 @@ def get_llm(provider: str, model: str, temperature: float = 0.2) -> ChatOpenAI:
                 temperature=temperature,
                 max_tokens=cred["max_tokens"],
                 timeout=cred["timeout"],
+                extra_body=extra_body,
+                max_retries=0,  # 调用失败策略由节点路由处理，不在 SDK 内隐式重试
             )
             _LLM_CACHE[key] = llm
         return llm
@@ -68,6 +85,69 @@ def llm_for(node: str) -> ChatOpenAI:
     """取某个专家节点该用的模型（含"provider 没 key 就降级"的逻辑，见 config.resolve_node_model）。"""
     info = config.resolve_node_model(node)
     return get_llm(info["provider"], info["model"], temperature=NODE_TEMPERATURE.get(node, 0.2))
+
+
+def _switch_reason(error: Exception) -> str | None:
+    if isinstance(error, (TimeoutError, ConnectionError, APIConnectionError)):
+        return type(error).__name__
+    if isinstance(error, APIStatusError) and (error.status_code in {408, 429} or error.status_code >= 500):
+        return f"HTTP {error.status_code}"
+    return None
+
+
+_MODEL_ATTEMPTS = ContextVar("model_attempts", default=None)
+
+
+def with_model_history(node):
+    """只收集当前节点的路由结果，随该节点的现有历史记录一起保存。"""
+    @wraps(node)
+    def run(state):
+        attempts = {}
+        token = _MODEL_ATTEMPTS.set(attempts)
+        try:
+            update = node(state)
+        finally:
+            _MODEL_ATTEMPTS.reset(token)
+        if attempts:
+            update["history"][-1]["model_attempts"] = list(attempts.values())
+        return update
+    return run
+
+
+def _record_model(provider: str, model: str, outcome: str, reason: str, fallback: bool = False):
+    attempts = _MODEL_ATTEMPTS.get()
+    if attempts is None:
+        return
+    key = (provider, model, outcome, reason, fallback)
+    if key not in attempts:
+        attempts[key] = dict(provider=provider, model=model, outcome=outcome, reason=reason, fallback=fallback, count=0)
+    attempts[key]["count"] += 1
+
+
+def _invoke_expert(node: str, invoke):
+    primary = config.resolve_node_model(node)
+    candidates = [(primary["provider"], primary["model"])]
+    for spec in config.NODE_MODEL_FALLBACKS.get(node, []):
+        provider, model = config.split_model_spec(spec)
+        candidate = (provider, model or config.PROVIDER_DEFAULT_MODEL.get(provider, ""))
+        if candidate not in candidates and config.provider_available(provider):
+            candidates.append(candidate)
+    last_reason = "provider_unavailable" if primary["fallback"] else "primary"
+    for index, (provider, model) in enumerate(candidates):
+        try:
+            result = invoke(provider, model)
+        except Exception as exc:
+            last_reason = _switch_reason(exc)
+            _record_model(provider, model, "failed", last_reason or type(exc).__name__, bool(index or primary["fallback"]))
+            logger.warning("model attempt failed node=%s model=%s:%s reason=%s", node, provider, model,
+                           last_reason or type(exc).__name__)
+            if last_reason is None or index == len(candidates) - 1:
+                raise
+        else:
+            _record_model(provider, model, "returned", last_reason, bool(index or primary["fallback"]))
+            logger.info("model used node=%s model=%s:%s requested=%s reason=%s",
+                        node, provider, model, primary["requested"], last_reason)
+            return result
 
 
 # --- 兼容旧调用点/旧脚本：等价于"用该 provider 的默认模型" ---
@@ -118,7 +198,7 @@ def _style_block(style: str = "", domain: str = "") -> str:
 
 
 # ============================================
-# 术语抽取（DeepSeek，一次 LLM 调用）
+# 术语抽取（按节点模型路由调用）
 # ============================================
 
 TERMINOLOGY_PROMPT = """你是一位{source_lang}→{target_lang}的专业术语专家。
@@ -159,8 +239,11 @@ def extract_terms(
         style_block=_style_block(style, domain),
         max_terms=max_terms,
     )
-    structured = get_deepseek_llm().with_structured_output(Glossary, method="function_calling")
-    result = structured.invoke(prompt)
+    def invoke(provider, model):
+        client = get_llm(provider, model, temperature=NODE_TEMPERATURE["terminology"])
+        return client.with_structured_output(Glossary, method="function_calling").invoke(prompt)
+
+    result = _invoke_expert("terminology", invoke)
     if result is None:
         raise RuntimeError("术语抽取未返回结构化结果")
 
@@ -258,7 +341,7 @@ def translate_segment(
             source_text=source_text,
         )
 
-    response = llm_for("translate").invoke(prompt)
+    response = _invoke_expert("translate", lambda p, m: get_llm(p, m, temperature=NODE_TEMPERATURE["translate"]).invoke(prompt))
     content = response.content if isinstance(response.content, str) else str(response.content)
     content = content.strip()
     if not content:
@@ -353,10 +436,11 @@ def _review_once(provider: str, model: str, prompt: str) -> dict:
                 result = ReviewResult.model_validate(result)
             review = _build_review(result)
             review["provider"] = provider
+            review["model"] = model
             return review
-        except Exception as exc:  # 网络错误/解析错误都重试一次，仍失败则交由上层降级
+        except (OutputParserException, ValidationError, ValueError) as exc:
             last_error = exc
-            print(f"[审校Agent:{provider}] 第 {attempt} 次结构化解析失败: {exc}")
+            logger.warning("review output invalid model=%s:%s attempt=%s reason=%s", provider, model, attempt, type(exc).__name__)
 
     raise ReviewUnavailableError(f"{provider} 结构化输出连续 2 次失败: {last_error}")
 
@@ -393,10 +477,9 @@ def review_translation(
 
     # ---------- 默认：只用 review 节点配置的那个模型（MODEL_REVIEW） ----------
     if len(providers) <= 1:
-        info = config.resolve_node_model("review")
-        review = _review_once(info["provider"], info["model"], prompt)
+        review = _invoke_expert("review", lambda p, m: _review_once(p, m, prompt))
         # 补上与投票模式一致的字段，前端/下游不需要判断"有没有投票"
-        review.update(vote_mode="single", providers=[info["provider"]], agreement_rate=1.0, disagreements=[])
+        review.update(vote_mode="single", providers=[review["provider"]], agreement_rate=1.0, disagreements=[])
         return review
 
     # ---------- 可选：REVIEW_PROVIDERS=qwen,glm 时两个模型并行投票 ----------
@@ -404,13 +487,17 @@ def review_translation(
     results: list[dict] = []
     errors: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=len(plans)) as pool:
-        futures = {pool.submit(_review_once, p, m, prompt): p for p, m in plans}
-        for future, provider in ((f, futures[f]) for f in futures):
+        futures = {pool.submit(_review_once, p, m, prompt): (p, m) for p, m in plans}
+        for future, (provider, model) in futures.items():
             try:
-                results.append(future.result())
+                result = future.result()
+                logger.info("model used node=review model=%s:%s reason=explicit vote", provider, result.get("model"))
+                results.append(result)
+                _record_model(provider, model, "returned", "parallel_vote")
             except Exception as exc:
-                errors[provider] = f"{type(exc).__name__}: {exc}"
-                print(f"[审校Agent] {provider} 不可用，本次投票跳过: {exc}")
+                errors[provider] = _switch_reason(exc) or type(exc).__name__
+                _record_model(provider, model, "failed", errors[provider])
+                logger.warning("model attempt failed node=review provider=%s reason=%s", provider, errors[provider])
 
     if not results:
         raise ReviewUnavailableError(f"所有审校模型均失败: {errors}")
@@ -471,7 +558,7 @@ def polish_translation(
         glossary_block=format_glossary(glossary),
         issues="\n".join(f"{index}. {issue}" for index, issue in enumerate(issues, 1)),
     )
-    response = llm_for("polish").invoke(prompt)
+    response = _invoke_expert("polish", lambda p, m: get_llm(p, m, temperature=NODE_TEMPERATURE["polish"]).invoke(prompt))
     content = response.content if isinstance(response.content, str) else str(response.content)
     content = content.strip()
     if not content:

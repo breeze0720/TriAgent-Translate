@@ -2,7 +2,8 @@
 /**
  * 新建任务弹层：原文（粘贴文本 / 上传文档）+ 语言/风格/领域 + 是否人工审核
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref } from 'vue'
+import WorkbenchDialog from './WorkbenchDialog.vue'
 
 const props = defineProps({
     submitting: { type: Boolean, default: false },
@@ -174,40 +175,32 @@ function requestClose() {
     emit('close')
 }
 
-function onKeydown(event) {
-    if (event.key === 'Escape') requestClose()
-}
-
-onMounted(async () => {
-    window.addEventListener('keydown', onKeydown)
-    await nextTick()
-    textareaRef.value?.focus()
-})
-
-onBeforeUnmount(() => {
-    window.removeEventListener('keydown', onKeydown)
-})
 </script>
 
 <template>
-    <div class="overlay" @click.self="requestClose">
-        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="create-task-title">
-            <header class="modal-head">
-                <div>
-                    <h2 id="create-task-title" class="modal-title">新建翻译任务</h2>
-                    <p class="modal-sub">提交后任务将立即进入流水线，可在右侧跟踪实时进度</p>
-                </div>
-                <button class="btn btn-sm btn-ghost" type="button" aria-label="关闭" @click="requestClose">×</button>
-            </header>
-
+    <WorkbenchDialog title="新建翻译任务" :busy="submitting" wide @close="requestClose">
+        <template #description><p>粘贴原文或上传文档，选择翻译语言。</p></template>
+        <form class="create-form" @submit.prevent="submit">
             <div class="modal-body">
-                <div class="mode-tabs" role="tablist" aria-label="原文输入方式">
+                <fieldset class="handoff-choice" :disabled="submitting">
+                    <legend class="field-label">定稿方式</legend>
+                    <div class="handoff-options">
+                        <label class="handoff-option">
+                            <input v-model="form.enable_human_review" type="radio" name="handoff" :value="false" />
+                            <span><strong>自动定稿</strong><small>通过自动审校后直接定稿。</small></span>
+                        </label>
+                        <label class="handoff-option">
+                            <input v-model="form.enable_human_review" type="radio" name="handoff" :value="true" />
+                            <span><strong>人工确认后定稿</strong><small>先暂停，可修改、通过或打回译文。</small></span>
+                        </label>
+                    </div>
+                </fieldset>
+                <div class="mode-tabs" role="group" aria-label="原文输入方式">
                     <button
                         class="mode-tab"
                         :class="{ active: mode === 'text' }"
                         type="button"
-                        role="tab"
-                        :aria-selected="mode === 'text'"
+                        :aria-pressed="mode === 'text'"
                         @click="switchMode('text')"
                     >
                         粘贴文本
@@ -216,8 +209,7 @@ onBeforeUnmount(() => {
                         class="mode-tab"
                         :class="{ active: mode === 'file' }"
                         type="button"
-                        role="tab"
-                        :aria-selected="mode === 'file'"
+                        :aria-pressed="mode === 'file'"
                         @click="switchMode('file')"
                     >
                         上传文档
@@ -234,24 +226,20 @@ onBeforeUnmount(() => {
                         ref="textareaRef"
                         v-model="form.source_text"
                         class="textarea"
-                        rows="8"
-                        placeholder="粘贴需要翻译的原文，支持多段落；段落会作为对照的切分依据。"
+                        rows="5" data-initial-focus
+                        placeholder="在这里粘贴需要翻译的原文"
                     ></textarea>
                 </div>
 
                 <div v-else class="field">
-                    <label class="field-label">
+                    <p class="field-label" id="source-file-label">
                         原文文档 <span class="req">必填</span>
                         <span v-if="fileMeta" class="count mono">{{ fileMeta.size }}</span>
-                    </label>
-                    <div
-                        class="dropzone"
+                    </p>
+                    <button
+                        type="button" class="dropzone"
                         :class="{ dragging, filled: !!fileMeta }"
-                        role="button"
-                        tabindex="0"
                         @click="browse"
-                        @keydown.enter.prevent="browse"
-                        @keydown.space.prevent="browse"
                         @dragover.prevent="dragging = true"
                         @dragleave.prevent="dragging = false"
                         @drop.prevent="onDrop"
@@ -264,10 +252,10 @@ onBeforeUnmount(() => {
                             <span class="dz-title">点击选择文件，或把文件拖进来</span>
                             <span class="dz-meta">支持 {{ formatLabel }}，单文件 ≤ {{ maxMb }} MB</span>
                         </template>
-                    </div>
+                    </button>
                     <input
                         ref="fileInputRef"
-                        class="visually-hidden"
+                        hidden aria-labelledby="source-file-label"
                         type="file"
                         :accept="accept"
                         @change="onFileChange"
@@ -317,290 +305,15 @@ onBeforeUnmount(() => {
                     </div>
                 </div>
 
-                <button
-                    class="switch-row"
-                    type="button"
-                    role="switch"
-                    :aria-checked="form.enable_human_review"
-                    @click="form.enable_human_review = !form.enable_human_review"
-                >
-                    <span class="switch" :class="{ on: form.enable_human_review }" aria-hidden="true">
-                        <span class="switch-knob"></span>
-                    </span>
-                    <span class="switch-text">
-                        <span class="switch-title">启用人工审核</span>
-                        <span class="switch-desc">译校完成后暂停，由你确认或修改译文；关闭则自动定稿</span>
-                    </span>
-                </button>
-
-                <p v-if="message" class="form-error">{{ message }}</p>
+                <p v-if="message" class="form-error" role="alert">{{ message }}</p>
             </div>
 
             <footer class="modal-foot">
                 <button class="btn" type="button" :disabled="submitting" @click="requestClose">取消</button>
-                <button class="btn btn-primary" type="button" :disabled="submitting" @click="submit">
+                <button class="btn btn-primary" type="submit" :disabled="submitting">
                     {{ submitting ? '创建中…' : '创建任务' }}
                 </button>
             </footer>
-        </div>
-    </div>
+        </form>
+    </WorkbenchDialog>
 </template>
-
-<style scoped>
-.modal-head {
-    display: flex;
-    flex: 0 0 auto;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 14px 16px 12px;
-    border-bottom: 1px solid var(--border);
-}
-
-.modal-title {
-    color: var(--text);
-    font-size: 14px;
-    font-weight: 600;
-}
-
-.modal-sub {
-    margin-top: 3px;
-    color: var(--muted);
-    font-size: 11.5px;
-    line-height: 1.6;
-}
-
-.modal-body {
-    flex: 1 1 auto;
-    padding: 14px 16px;
-    overflow-y: auto;
-}
-
-.field + .field,
-.field-grid {
-    margin-top: 12px;
-}
-
-.field-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-}
-
-.field-label {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-}
-
-.req {
-    color: var(--danger);
-    font-size: 10.5px;
-}
-
-.count {
-    margin-left: auto;
-    color: var(--faint);
-    font-size: 11px;
-}
-
-/* ---- 输入方式切换：粘贴文本 / 上传文档 ---- */
-.mode-tabs {
-    display: inline-flex;
-    gap: 2px;
-    margin-bottom: 12px;
-    padding: 2px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--panel-2);
-}
-
-.mode-tab {
-    padding: 5px 12px;
-    border-radius: 5px;
-    color: var(--muted);
-    font-size: 12px;
-    transition: background var(--dur) ease, color var(--dur) ease;
-}
-
-.mode-tab:hover {
-    color: var(--text);
-}
-
-.mode-tab.active {
-    background: var(--panel);
-    color: var(--text);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
-
-/* ---- 拖拽上传区 ---- */
-.dropzone {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    min-height: 132px;
-    padding: 16px;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-sm);
-    background: var(--panel-2);
-    text-align: center;
-    transition: border-color var(--dur) ease, background var(--dur) ease;
-    cursor: pointer;
-}
-
-.dropzone:hover {
-    border-color: var(--accent);
-}
-
-.dropzone.dragging {
-    border-color: var(--accent);
-    background: var(--panel-3);
-}
-
-.dropzone.filled {
-    border-style: solid;
-    border-color: var(--accent);
-}
-
-.dz-title {
-    color: var(--text);
-    font-size: 12.5px;
-    font-weight: 500;
-}
-
-.dz-name {
-    max-width: 100%;
-    color: var(--text);
-    font-size: 12.5px;
-    word-break: break-all;
-}
-
-.dz-meta {
-    color: var(--muted);
-    font-size: 11.5px;
-}
-
-.dz-hint {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 6px;
-    color: var(--faint);
-    font-size: 11px;
-    line-height: 1.6;
-}
-
-.dz-clear {
-    flex: 0 0 auto;
-    color: var(--accent);
-    font-size: 11px;
-    text-decoration: underline;
-}
-
-.visually-hidden {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-}
-
-.switch-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    width: 100%;
-    margin-top: 14px;
-    padding: 10px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--panel-2);
-    text-align: left;
-    transition: border-color var(--dur) ease, background var(--dur) ease;
-}
-
-.switch-row:hover {
-    border-color: var(--border-strong);
-}
-
-.switch {
-    position: relative;
-    flex: 0 0 auto;
-    width: 30px;
-    height: 18px;
-    margin-top: 2px;
-    border: 1px solid var(--border-strong);
-    border-radius: 999px;
-    background: var(--panel-3);
-    transition: background var(--dur) ease, border-color var(--dur) ease;
-}
-
-.switch.on {
-    border-color: var(--accent);
-    background: var(--accent);
-}
-
-.switch-knob {
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--panel);
-    transition: transform var(--dur) ease;
-}
-
-.switch.on .switch-knob {
-    transform: translateX(12px);
-}
-
-.switch-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-}
-
-.switch-title {
-    color: var(--text);
-    font-size: 12.5px;
-    font-weight: 500;
-}
-
-.switch-desc {
-    color: var(--muted);
-    font-size: 11.5px;
-    line-height: 1.55;
-}
-
-.form-error {
-    margin-top: 10px;
-    padding: 7px 9px;
-    border: 1px solid var(--danger-border);
-    border-radius: var(--radius-sm);
-    background: var(--danger-soft);
-    color: var(--danger);
-    font-size: 12px;
-}
-
-.modal-foot {
-    display: flex;
-    flex: 0 0 auto;
-    justify-content: flex-end;
-    gap: 8px;
-    padding: 12px 16px;
-    border-top: 1px solid var(--border);
-}
-
-@media (max-width: 560px) {
-    .field-grid {
-        grid-template-columns: 1fr;
-    }
-}
-</style>
